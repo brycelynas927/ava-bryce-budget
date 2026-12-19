@@ -466,6 +466,92 @@ function uiIcon(name){const paths={trip:'<path d="M22 2 9 15M22 2l-7 20-4-9-9-4 
 function navigation(active){return `<nav class="bottom" aria-label="Main navigation">${[['home','Home'],['calendar','Calendar'],['bills','Bills'],['goals','Goals'],['trip','Trip'],['more','More']].map(([id,label])=>`<button class="tab ${active===id?'active':''}" data-nav="${id}" aria-label="${label}"><span class="ico">${uiIcon(id)}</span>${label}</button>`).join('')}</nav>`}
 function section(title,cta,text){return `<div class="sectionhead"><h2>${title}</h2>${cta?`<button ${text||''}>${cta} ›</button>`:''}</div>`}
 
+
+function adaptivePayday(c,extra=0,surprise=0){
+ const cents=n=>Math.max(0,Math.round((Number(n)||0)*100)),dollars=n=>n/100;
+ const manualFor=key=>(state.plan[key]||[]).filter(r=>!r.adaptiveAssistant);
+ const fixedFor=v=>cents(v.joint)+cents(v.rent)+2*cents(v.personal);
+ const v=periodFinances(c),manual=manualFor(c.key),manualTotal=manual.reduce((s,r)=>s+cents(r.amount),0),fixed=fixedFor(v)+manualTotal;
+ const income=cents(v.income),hypothetical=cents(extra),unexpected=cents(surprise),capacity=income+hypothetical-fixed-unexpected;
+ let left=Math.max(0,capacity);
+ const validDate=d=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(parseDay(d).getTime());
+ const periodsTo=d=>validDate(d)?Math.max(1,Math.floor((calUtc(d)-calUtc(c.key))/1209600000)+1):null;
+ const already=id=>manual.filter(r=>r.ref===id).reduce((s,r)=>s+cents(r.amount),0);
+ const items=[];
+ for(const d of state.debts){
+  const balance=Math.max(0,cents(debtBalance(d))-already(d.id));if(!balance)continue;
+  const n=periodsTo(d.deadline);
+  const minKnown=d.minimum!==undefined&&d.minimum!==null&&d.minimum!=='';
+  const minimum=Math.min(balance,Math.max(0,Math.ceil(cents(d.minimum)*12/26)-already(d.id)));
+  items.push({ref:d.id,name:d.name,type:'debt',balance,n,deadline:validDate(d.deadline)?d.deadline:'',minimum,minKnown,amount:0});
+ }
+ for(const g of state.goals){
+  if(!g.active||!(g.target>0))continue;
+  const balance=Math.max(0,cents(g.target)-cents(g.saved)-already(g.id));if(!balance)continue;
+  const n=periodsTo(g.deadline);
+  items.push({ref:g.id,name:g.name,type:'goal',balance,n,deadline:validDate(g.deadline)?g.deadline:'',minimum:0,minKnown:true,amount:0});
+ }
+ function allocate(item,wanted){const amount=Math.min(left,Math.max(0,item.balance-item.amount),Math.max(0,wanted));item.amount+=amount;left-=amount;}
+ const dated=items.filter(x=>x.n!==null).sort((a,b)=>a.n-b.n||a.deadline.localeCompare(b.deadline)||Number(b.type==='debt')-Number(a.type==='debt'));
+ for(const item of items.filter(x=>x.type==='debt'))allocate(item,item.minimum);
+ for(const item of dated)allocate(item,Math.max(0,Math.ceil(item.balance/item.n)-item.amount));
+ // Keep more urgent dated commitments ahead of optional extras.
+ for(const item of dated)allocate(item,item.balance-item.amount);
+ const undatedDebt=items.filter(x=>x.type==='debt'&&x.n===null&&x.ref==='cards');
+ for(const item of undatedDebt)allocate(item,item.balance-item.amount);
+ const futureAvail=[Math.max(0,capacity)];
+ const maxPeriods=Math.min(260,Math.max(1,...dated.map(x=>x.n)));
+ for(let i=1;i<maxPeriods;i++){
+   const start=addDays(c.start,14*i),p={start,end:addDays(start,13),key:iso(start)},f=periodFinances(p);
+   const regular=cents(f.income),manualFuture=manualFor(p.key).reduce((s,r)=>s+cents(r.amount),0);
+   const ongoingMinimum=items.filter(x=>x.type==='debt'&&x.n===null).reduce((s,x)=>s+x.minimum,0);
+   futureAvail.push(Math.max(0,regular-fixedFor(f)-manualFuture-ongoingMinimum));
+ }
+ let required=0,gaps=[];
+ const dates=[...new Set(dated.map(x=>x.deadline))].sort();
+ for(const date of dates){
+   const group=dated.filter(x=>x.deadline===date),n=group[0].n;
+   required+=group.reduce((s,x)=>s+x.balance,0);
+   if(n>260)continue;
+   const currentOtherMinimum=items.filter(x=>x.type==='debt'&&x.n===null).reduce((s,x)=>s+x.minimum,0);
+   const projected=Math.max(0,futureAvail.slice(0,n).reduce((s,x)=>s+x,0)-currentOtherMinimum);
+   const gap=Math.max(0,required-projected);
+   gaps.push({date,n,required,projected,gap,perPeriod:Math.ceil(gap/n),monthly:Math.ceil(gap/n*26/12)});
+ }
+ const actual=txInRange(c.start,c.end),recordedIncome=sum(actual.filter(t=>t.type==='income').map(t=>t.amount)),recordedOut=sum(actual.filter(t=>['expense','bill','debt','goal','personal'].includes(t.type)).map(t=>t.amount));
+ return {v,manual,manualTotal:dollars(manualTotal),fixed:dollars(fixed),income:dollars(income),extra:dollars(hypothetical),surprise:dollars(unexpected),bad:capacity<0,shortfall:dollars(Math.max(0,-capacity)),cushion:dollars(left),items:items.map(x=>({...x,balance:dollars(x.balance),amount:dollars(x.amount),minimum:dollars(x.minimum),pace:x.n?dollars(Math.ceil(x.balance/x.n)):null})),gaps:gaps.map(x=>({...x,gap:dollars(x.gap),required:dollars(x.required),projected:dollars(x.projected),monthly:dollars(x.monthly),perPeriod:dollars(x.perPeriod)})),recordedIncome,recordedOut};
+}
+function adaptiveAssistantHtml(c,extra=0,surprise=0){
+ const p=adaptivePayday(c,extra,surprise),scenario=!!(p.extra||p.surprise),dated=p.items.filter(x=>x.n!==null),undated=p.items.filter(x=>x.n===null),gaps=p.gaps.filter(g=>g.gap>0),missing=p.items.filter(x=>x.type==='debt'&&!x.minKnown);
+ const row=(name,amount,reason='')=>'<div class="smartline"><span>'+esc(name)+(reason?'<small style="display:block;color:var(--muted);font-size:11px">'+esc(reason)+'</small>':'')+'</span><b>'+money(amount)+'</b></div>';
+ const priorityRows=[...p.items].sort((a,b)=>(a.n??9999)-(b.n??9999));
+ return '<div class="small muted">Plan for '+fmtDate(c.start)+' – '+fmtDate(c.end)+'. All amounts use your current recorded goals, balances and pay estimate. Nothing is transferred.</div>'+
+ '<div class="card" style="padding:13px;margin:12px 0"><div class="spaced"><strong>Every dollar has a job</strong><span class="pill '+(p.bad?'alert':'')+'">'+(p.bad?'Needs attention':'Fully assigned')+'</span></div>'+
+ row('Combined pay',p.income)+(p.extra?row('Hypothetical net extra',p.extra):'')+row('Bills, rent and personal spending',p.fixed-p.manualTotal)+(p.manualTotal?row('Your existing manual allocations',p.manualTotal):'')+(p.surprise?row('Hypothetical unexpected cost',p.surprise):'')+
+ priorityRows.map(x=>row(x.name,x.amount,x.n!==null?(x.amount<x.pace?'Behind recommended pace · ':'Due ')+fmtDate(parseDay(x.deadline))+' '+parseDay(x.deadline).getFullYear():x.type==='debt'?'Minimum / extra payment · set payoff date':'No deadline · add one to prioritize')).join('')+
+ row('Available cash cushion',p.cushion,'Kept accessible, not spent')+
+ '<div class="smartbalance"><span>'+(p.bad?'Shortfall before saving':'Unassigned')+'</span><strong>'+money(p.bad?p.shortfall:0)+'</strong></div></div>'+
+ (p.bad?'<p class="helper-warning">Your protected commitments exceed available income. Review expenses or confirm extra net income before approving.</p>':'')+
+ (missing.length?'<p class="helper-warning">Confirm statement minimums for '+esc(missing.map(x=>x.name).join(', '))+'. Debt interest is excluded from these estimates.</p>':'')+
+ (p.items.some(x=>x.type==='debt'&&x.amount<x.minimum)?'<p class="helper-warning">This paycheque cannot cover all estimated debt minimum contributions. Check actual statement due dates and minimums before approving.</p>':'')+
+ '<div class="sectionhead"><h2>Get ahead</h2></div>'+
+ (gaps.length?gaps.slice(0,4).map(g=>'<div class="card" style="padding:12px;margin:8px 0"><div class="spaced"><strong>By '+fmtDate(parseDay(g.date))+' '+parseDay(g.date).getFullYear()+'</strong><strong class="negative">'+money(g.gap)+' short</strong></div><p class="small">An extra <b>'+money(g.monthly)+'/month</b> net (or '+money(g.perPeriod)+' per paycheque) could close the combined deadline gap. Alternatively, revise flexible deadlines or reduce future costs.</p></div>').join(''):dated.length?'<div class="info-card">No shortfall projected for dated goals at current estimates. Extra earnings are optional.</div>':'<div class="info-card">Add goal and debt deadlines to calculate your actual savings pace and extra-income target.</div>')+
+ '<p class="tiny muted">Forecasts use regular expected income and upcoming bill estimates, exclude interest and future unconfirmed side income, and may count future manual allocations conservatively. Update pay and expenses when school or life changes.</p>'+
+ '<div class="sectionhead"><h2>What if life changes?</h2></div><div class="field-inline">'+field('Extra income after costs & taxes',input('extra',extra,'number','min="0" step="0.01"'))+field('Unexpected expense',input('surprise',surprise,'number','min="0" step="0.01"'))+'</div><button type="button" class="outline full" data-action="adaptivepreview">Recalculate scenario</button>'+
+ (scenario?'<p class="helper-warning">Scenario only. Clear both amounts and recalculate to approve your regular plan. Record confirmed income and spending separately.</p>':'')+
+ '<div class="sectionhead" style="margin-top:16px"><h2>Recorded this period</h2></div>'+row('Actual income logged',p.recordedIncome)+row('Actual outflows & transfers logged',p.recordedOut)+
+ '<p class="tiny muted">Logged amounts are not a bank reconciliation; missing transactions cannot be detected automatically. Planned allocations never count as actual payments.</p>'+
+ (undated.length?'<p class="small muted">Missing target dates: '+esc(undated.map(x=>x.name).join(', '))+'. Edit under Goals or Debt to improve suggestions.</p>':'');
+}
+function applyAdaptivePayday(c){
+ const p=adaptivePayday(c);if(p.bad)return false;
+ state.periodConfigs??={};state.plan??={};
+ const credit=p.items.find(x=>x.ref==='cards'&&x.type==='debt')?.amount||0,cars=p.items.find(x=>x.ref==='cars'&&x.type==='goal')?.amount||0;
+ state.periodConfigs[c.key]={...(state.periodConfigs[c.key]||{}),credit,cars};
+ state.plan[c.key]=[...p.manual,...p.items.filter(x=>x.amount>0&&!(x.ref==='cards'&&x.type==='debt')&&!(x.ref==='cars'&&x.type==='goal')).map(x=>({id:uid(),ref:x.ref,name:x.name,amount:x.amount,type:x.type,adaptiveAssistant:true})),...(p.cushion>0?[{id:uid(),ref:'adaptive-cushion',name:'Accessible cash cushion',amount:p.cushion,type:'reserve',adaptiveAssistant:true}]:[])];
+ return true;
+}
+
 function paydaySuggestion(c,mode){
  const v=periodFinances(c),fixed=cashRound(v.joint+v.rent+v.personal*2+v.other),extra=Math.max(0,cashRound(v.income-fixed)),cars=state.goals.find(g=>g.id==='cars');
  const carRemaining=Math.max(0,(cars?.target||0)-(cars?.saved||0)),card=getDebt('cards'),cardRemaining=card?debtBalance(card):0;
@@ -514,7 +600,7 @@ function home(){
  todayPanel()+
  '<div class="new-pay-card"><div class="spaced"><span class="eyebrow">OUR COMBINED PAYCHEQUE</span><button class="text-btn" data-action="editperiodplan">Edit ✎</button></div><div class="new-pay-total">'+money(v.income)+'</div><p class="subdued">'+(v.cfg.income===undefined?'Starting estimate — enter the actual amount on payday':'Amount entered for these two weeks')+'</p><div class="new-pay-progress"><span style="width:'+Math.max(0,Math.min(100,v.income?100*spent/v.income:0))+'%"></span></div><div class="new-pay-parts"><div><small>Assigned to our plan</small><strong>'+money(spent)+'</strong></div><div><small>'+(short?'Shortfall':'Still to assign')+'</small><strong class="'+(short?'negative':'positive')+'">'+(short?'−':'')+money(Math.abs(v.left))+'</strong></div></div>'+
  (short?'<div class="new-pay-warning">⚠ Planned amounts exceed the paycheque. Review the money split.</div>':'')+
- '<button class="solid full" data-action="period">Plan this paycheque →</button><button class="smartlink" data-action="smartpayday">✨ Suggest how to split this paycheque ›</button></div>'+
+ '<button class="solid full" data-action="period">Plan this paycheque →</button><button class="smartlink" data-action="smartpayday">Financial assistant · what should we prioritize? ›</button></div>'+
  '<div class="new-section-top"><h2>Where the money goes</h2><button data-action="editperiodplan">Adjust ›</button></div><div class="new-money-list">'+
  '<button class="new-money-row" data-action="jointbreakdown"><span class="money-row-symbol">🏡</span><span class="money-row-text"><strong>Joint account</strong><small>Bills, groceries, gas and cats · tap for details</small></span><b>'+money(v.joint)+'</b><span class="money-row-arrow">›</span></button>'+
  '<button class="new-money-row" data-action="rentcash"><span class="money-row-symbol peach">💵</span><span class="money-row-text"><strong>Rent cash</strong><small>'+(cash?'Cash withdrawn ✓':'Take out $650 cash each payday')+'</small></span><b>'+money(v.rent)+'</b><span class="money-row-arrow">›</span></button>'+
@@ -924,8 +1010,8 @@ function periodScreen(){
  '<button class="new-money-row" data-action="rentcash"><span class="money-row-symbol peach">💵</span><span class="money-row-text"><strong>Rent cash</strong><small>'+(rentWithdrawalFor(c.key)?'Withdrawn ✓':'$650 every two-week payday')+'</small></span><b>'+money(v.rent)+'</b></button>'+
  '<div class="new-money-row"><span class="money-row-symbol blush">♡</span><span class="money-row-text"><strong>Personal accounts</strong><small>'+money(v.personal)+' per person</small></span><b>'+money(v.personal*2)+'</b></div>'+
  '<div class="new-money-row"><span class="money-row-symbol blue">💳</span><span class="money-row-text"><strong>Credit cards</strong><small>Plan a payment</small></span><b>'+money(v.credit)+'</b></div>'+
- '<div class="new-money-row"><span class="money-row-symbol ochre">🚗</span><span class="money-row-text"><strong>Car repairs</strong><small>Priority before winter</small></span><b>'+money(v.cars)+'</b></div>'+
- (v.other?'<div class="new-money-row"><span class="money-row-symbol">🌱</span><span class="money-row-text"><strong>Extra savings allocations</strong></span><b>'+money(v.other)+'</b></div>':'')+'</div><button class="outline full" style="margin-top:10px" data-action="editperiodplan">Edit the money split ✎</button>'+
+ '<div class="new-money-row"><span class="money-row-symbol ochre">🚗</span><span class="money-row-text"><strong>Car repairs</strong><small>Current target</small></span><b>'+money(v.cars)+'</b></div>'+
+ (state.plan[c.key]||[]).map(r=>'<div class="new-money-row"><span class="money-row-symbol">'+(r.type==='reserve'?'♡':'🌱')+'</span><span class="money-row-text"><strong>'+esc(r.name)+'</strong><small>'+(r.adaptiveAssistant?'Assistant recommendation':'Manual allocation')+'</small></span><b>'+money(r.amount)+'</b></div>').join('')+'</div><button class="outline full" style="margin-top:10px" data-action="editperiodplan">Edit the money split ✎</button><button class="solid full" style="margin-top:8px" data-action="smartpayday">Review recommended allocations ›</button>'+
  '<div class="new-leftover"><div><small>'+(v.left<0?'More planned than income':'Still to assign')+'</small><strong class="'+(v.left<0?'negative':'positive')+'">'+(v.left<0?'−':'')+money(Math.abs(v.left))+'</strong></div><span>'+(v.left<0?'⚠ Review your allocations':'✓ Fits the entered pay')+'</span></div>'+
  (fullRent?'<div class="new-rent-warning">💵 Full monthly rent is '+money(state.bills.find(isRentBill)?.amount||1300)+'. Set aside '+money(v.rent)+' cash now and confirm the other rent cash is already saved.</div>':'')+'</section>'+
  '<section class="new-plan-step"><div class="step-label"><b>3</b><span><strong>Check the bills due</strong><small>Make sure joint covers them</small></span></div>'+
@@ -1074,10 +1160,10 @@ function openModal(name,args={}){modal=name;modalArgs=args;paintModal()};functio
 function field(label,input){return `<div class="field"><label>${label}</label>${input}</div>`}function input(name,val,type='text',attrs=''){return `<input name="${name}" type="${type}" value="${esc(val)}" ${attrs}>`};function sel(name,options,selected=''){return `<select name="${name}">${options.map(([id,l])=>`<option value="${esc(id)}" ${String(id)===String(selected)?'selected':''}>${esc(l)}</option>`).join('')}</select>`};
 function paintModal(){if(!modal)return;let title='',html='',button='Save',action=modal;
 if(modal==='smartpayday'){
- const c=getCycle(),mode=modalArgs.mode||'balanced',p=paydaySuggestion(c,mode);
- title='✨ Your payday assistant';
- html=paydayPreview(c,mode);
- button=p.bad?'Review your budget first':'Apply suggestions to this period';action='smartpayday';
+ const c=getCycle(),extra=modalArgs.extra||0,surprise=modalArgs.surprise||0,p=adaptivePayday(c,extra,surprise);
+ title='Your financial assistant';
+ html=adaptiveAssistantHtml(c,extra,surprise);
+ button=p.bad||extra||surprise?'Review plan first':'Approve suggested allocations';action='smartpayday';
 }
 else if(modal==='weeklyreview'){
  const w=checkinWeek();title='Our weekly money check-in ♡';
@@ -1170,7 +1256,7 @@ else if(modal==='debtdetail'){
  html='<div class="info-card">Current recorded balance: <b>'+money(debtBalance(d))+'</b> · Payments logged: '+money(debtPaid(d.id))+'</div>'+
  field('Correct balance from statement ($)',input('balance',debtBalance(d),'number','min="0" step="0.01" required'))+
  '<div class="field-inline">'+field('APR — annual interest rate (%)',input('apr',d.apr??'','number','min="0" max="99" step="0.01" placeholder="Enter actual APR"'))+
- field('Minimum payment per month ($)',input('minimum',d.minimum??'','number','min="0" step="0.01" placeholder="Statement minimum"'))+'</div>'+
+ field('Minimum payment per month ($)',input('minimum',d.minimum??'','number','min="0" step="0.01" placeholder="Statement minimum"'))+'</div>'+field('Target payoff date (optional)',input('deadline',d.deadline||'','date'))+
  '<div class="help">Enter your actual APR and monthly minimum from a statement. Use 0% for loans with confirmed no interest. These values are only for estimating payoff; they do not add interest automatically to your recorded balance.</div>'+
  '<button type="button" class="outline full" data-action="addpayment" data-id="'+esc(d.id)+'">Record a payment instead</button>';
 }
@@ -1212,11 +1298,9 @@ if(m==='personaltransfer'){
  save();closeModal();render();showToast('Transfer recorded — balances unchanged');return;
 }
 if(m==='smartpayday'){
- const c=getCycle(),p=paydaySuggestion(c,modalArgs.mode||'balanced');
- if(p.bad){showToast('Please fix the shortfall before applying');return}
- state.periodConfigs??={};const cfg=state.periodConfigs[c.key]||{};
- state.periodConfigs[c.key]={...cfg,credit:p.credit,cars:p.car};
- save();closeModal();render();showToast('Suggested allocations applied to this pay period ✓');
+ if(Number(data.extra||0)>0||Number(data.surprise||0)>0||modalArgs.extra||modalArgs.surprise){showToast('Clear the hypothetical scenario and recalculate before approving');return}
+ if(!applyAdaptivePayday(getCycle())){showToast('Please resolve the shortfall before approving');return}
+ save();closeModal();render();showToast('Plan approved ✓ No money has moved.');
  return;
 }
 if(m==='weeklyreview'){
@@ -1253,7 +1337,7 @@ else if(m==='snowballbudget'){const budget=Number(data.debtBudget);if(!(budget>0
 else if(m==='debtdetail'){const d=getDebt(modalArgs.id),balance=Number(data.balance);if(!Number.isFinite(balance)||balance<0){showToast('Enter a valid balance');return}
  const apr=data.apr===''?undefined:Number(data.apr),minimum=data.minimum===''?undefined:Number(data.minimum);
  if((apr!==undefined&&(!Number.isFinite(apr)||apr<0||apr>99))||(minimum!==undefined&&(!Number.isFinite(minimum)||minimum<0))){showToast('Check your APR and minimum payment');return}
- d.base=balance+debtPaid(d.id);if(apr===undefined)delete d.apr;else d.apr=apr;if(minimum===undefined)delete d.minimum;else d.minimum=minimum;
+ d.base=balance+debtPaid(d.id);d.deadline=data.deadline||'';if(apr===undefined)delete d.apr;else d.apr=apr;if(minimum===undefined)delete d.minimum;else d.minimum=minimum;
  showToast('Debt details saved')}
 else if(m==='addevent'||m==='editevent'){
  const name=String(data.name||'').trim(),kind=['appointment','reminder','personal','finance'].includes(data.kind)?data.kind:'personal';
@@ -1290,6 +1374,11 @@ if(a==='setperson'){
 }
 if(a==='journalperson'){
  if(!['all','ava','bryce','joint','unassigned'].includes(id))return;journalPerson=id;render();return;
+}
+if(a==='adaptivepreview'){
+ const form=$('#modalform');if(!form)return;
+ const read=name=>Math.min(100000000,Math.max(0,Number(form.elements[name]?.value)||0));
+ modalArgs.extra=read('extra');modalArgs.surprise=read('surprise');paintModal();return;
 }
 if(a==='splitmode'){
  if(!['balanced','debt','cars'].includes(id))return;
